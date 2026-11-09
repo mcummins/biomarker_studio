@@ -1183,7 +1183,9 @@ def plot_single_test(df: pd.DataFrame, test: str,
         if lab_exists and pd.notna(r.get("Lab")):
             parts.append(f"Lab: {r.get('Lab')}")
         if notes_exists and pd.notna(r.get("Notes")):
-            parts.append(f"Notes: {r.get('Notes')}")
+            # Wrap long notes: an unwrapped line makes the hover box wider than
+            # the chart, and Plotly clips it (hiding the date and value too).
+            parts.append(_wrap_hover_text(f"Notes: {r.get('Notes')}", width=42, max_lines=10))
         return "<br>".join(parts)
 
     hover = g.apply(_hover_row, axis=1)
@@ -1372,7 +1374,7 @@ def plot_fitbit_timeseries(df: pd.DataFrame, y_col: str, title: str,
 # Epigenetic clock visualization helpers
 # ---------------------------------------------------------------------------
 
-def _epi_hover_text(text: str, width: int = 72, max_lines: int = 6) -> str:
+def _wrap_hover_text(text: str, width: int = 72, max_lines: int = 6) -> str:
     """Wrap free text for a Plotly hover box (which only understands <br>)."""
     import textwrap
     safe = str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -1510,7 +1512,7 @@ def plot_epi_series(
             parts.append("<i>Derived: predicted age − calendar age</i>")
         note = (sample_notes or {}).get(when)
         if note:
-            parts.append(f"<i>{_epi_hover_text(note)}</i>")
+            parts.append(f"<i>{_wrap_hover_text(note)}</i>")
         hover.append("<br>".join(parts))
     fig.add_trace(go.Scatter(
         x=g["Date"], y=y, mode="lines+markers", name=title, hoverinfo="text", text=hover,
