@@ -220,6 +220,12 @@ EPI_COMPOSITION_COLORS = [
 # 1.6–2.2 range that resistance-training meta-analyses converge on. Shaded
 # green on the protein chart, with below-floor amber.
 PROTEIN_TARGET_G_PER_KG = (1.6, 2.2)
+# The wearable overstates daily expenditure relative to Cronometer-logged
+# intake. Over the best-logged stretch of the 2026 cut (Oct 5 – Nov 26, 51 of
+# 53 days logged) the scale-implied maintenance was 3,013 kcal/day against a
+# device average of 3,308. Subtracted from the device figure on the Diet
+# charts; re-measure after the next long, well-logged stretch.
+DEVICE_EXPENDITURE_BIAS_KCAL = 300
 DIET_INTAKE_COLOR = "#E07A5F"
 DIET_EXPENDITURE_COLOR = "#7EB8DA"
 DIET_MACRO_COLORS = {"Protein": "#81B29A", "Carbs": "#F2CC8F", "Fat": "#C97B63", "Alcohol": "#A991FF"}
@@ -1893,19 +1899,21 @@ def daily_bodyweight_series(weight_df: pd.DataFrame) -> pd.Series:
 
 def build_diet_frame(diet_df: pd.DataFrame, weight_df: pd.DataFrame, activity_df: pd.DataFrame) -> pd.DataFrame:
     """Logged days with bodyweight-normalised protein and the day's energy
-    balance against the wearable's expenditure estimate."""
+    balance against the wearable's bias-corrected expenditure estimate.
+    DeviceExpenditure keeps the raw device figure for the data table."""
     data = diet_df.copy()
     data["Date"] = pd.to_datetime(data["Date"]).dt.normalize()
     bodyweight = daily_bodyweight_series(weight_df)
     data["Bodyweight"] = data["Date"].map(bodyweight) if not bodyweight.empty else np.nan
     data["ProteinPerKg"] = data["Protein"] / data["Bodyweight"]
-    data["Expenditure"] = np.nan
+    data["DeviceExpenditure"] = np.nan
     if not activity_df.empty and "Calories" in activity_df.columns:
         expenditure = activity_df.dropna(subset=["Calories"]).copy()
         expenditure["Date"] = pd.to_datetime(expenditure["Date"]).dt.normalize()
         # Today's device total is still accumulating; leave it out.
         expenditure = expenditure[expenditure["Date"] < pd.Timestamp.today().normalize()]
-        data["Expenditure"] = data["Date"].map(expenditure.groupby("Date")["Calories"].mean())
+        data["DeviceExpenditure"] = data["Date"].map(expenditure.groupby("Date")["Calories"].mean())
+    data["Expenditure"] = data["DeviceExpenditure"] - DEVICE_EXPENDITURE_BIAS_KCAL
     data["Balance"] = data["Calories"] - data["Expenditure"]
     return data.sort_values("Date").reset_index(drop=True)
 
@@ -1923,8 +1931,9 @@ def _diet_chart_title(fig: go.Figure, title: str) -> None:
 
 
 def add_expenditure_overlay(fig: go.Figure, activity_df: pd.DataFrame, date_window=None) -> go.Figure:
-    """Overlay the wearable's 7-day-average expenditure on an intake chart so
-    the gap between the lines is the running deficit or surplus."""
+    """Overlay the wearable's bias-corrected 7-day-average expenditure on an
+    intake chart so the gap between the lines is the running deficit or
+    surplus."""
     if activity_df.empty or "Calories" not in activity_df.columns:
         return fig
     expenditure = activity_df.dropna(subset=["Calories"]).copy()
@@ -1939,10 +1948,11 @@ def add_expenditure_overlay(fig: go.Figure, activity_df: pd.DataFrame, date_wind
         .reset_index()
     )
     rolling = _diet_window(rolling, date_window)
+    rolling["Calories"] = rolling["Calories"] - DEVICE_EXPENDITURE_BIAS_KCAL
     fig.add_trace(go.Scatter(
-        x=rolling["Date"], y=rolling["Calories"], mode="lines", name="Expenditure (device, 7-day avg)",
+        x=rolling["Date"], y=rolling["Calories"], mode="lines", name="Expenditure (device, corrected, 7-day avg)",
         line=dict(color=DIET_EXPENDITURE_COLOR, width=2),
-        hovertemplate="<b>Expenditure, 7-day avg</b><br>%{x|%Y-%m-%d}<br>kcal: %{y:.0f}<extra></extra>",
+        hovertemplate="<b>Expenditure (corrected), 7-day avg</b><br>%{x|%Y-%m-%d}<br>kcal: %{y:.0f}<extra></extra>",
     ))
     fig.update_layout(
         showlegend=True,
@@ -1952,8 +1962,8 @@ def add_expenditure_overlay(fig: go.Figure, activity_df: pd.DataFrame, date_wind
 
 
 def plot_diet_balance(df: pd.DataFrame, date_window=None, height: int = 340) -> go.Figure:
-    """Daily calories eaten minus the device's expenditure estimate: deficit
-    days green, surplus days amber, with a 7-day average line."""
+    """Daily calories eaten minus the bias-corrected device expenditure:
+    deficit days green, surplus days amber, with a 7-day average line."""
     fig = go.Figure()
     data = df.dropna(subset=["Balance"]).sort_values("Date")
     if data.empty:
@@ -4044,7 +4054,7 @@ def page_fitbit_data():
                     render_metric_card(
                         "Average Balance",
                         format_fitbit_metric_value(balance.mean(), "kcal / day", 0, signed=True),
-                        f"vs device expenditure · latest {balance.iloc[-1]:+,.0f}",
+                        f"vs corrected device expenditure · latest {balance.iloc[-1]:+,.0f}",
                     )
             with n3:
                 per_kg = diet_df["ProteinPerKg"].dropna()
