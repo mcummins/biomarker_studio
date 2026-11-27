@@ -221,11 +221,14 @@ EPI_COMPOSITION_COLORS = [
 # green on the protein chart, with below-floor amber.
 PROTEIN_TARGET_G_PER_KG = (1.6, 2.2)
 # The wearable overstates daily expenditure relative to Cronometer-logged
-# intake. Over the best-logged stretch of the 2026 cut (Oct 5 – Nov 26, 51 of
-# 53 days logged) the scale-implied maintenance was 3,013 kcal/day against a
-# device average of 3,308. Subtracted from the device figure on the Diet
-# charts; re-measure after the next long, well-logged stretch.
+# intake while cutting. Over the best-logged stretch of the 2026 cut (Oct 5 –
+# Nov 26, 51 of 53 days logged) the scale-implied maintenance was 3,013
+# kcal/day against a device average of 3,308. The bias depends on the phase
+# (the device was roughly right during the Feb–Mar 2026 bulk), so the
+# correction applies only from the start of the cut; re-measure and move the
+# start date when the next phase begins.
 DEVICE_EXPENDITURE_BIAS_KCAL = 300
+DEVICE_EXPENDITURE_BIAS_FROM = pd.Timestamp("2026-07-13")
 DIET_INTAKE_COLOR = "#E07A5F"
 DIET_EXPENDITURE_COLOR = "#7EB8DA"
 DIET_MACRO_COLORS = {"Protein": "#81B29A", "Carbs": "#F2CC8F", "Fat": "#C97B63", "Alcohol": "#A991FF"}
@@ -1897,6 +1900,11 @@ def daily_bodyweight_series(weight_df: pd.DataFrame) -> pd.Series:
     return daily.rolling(7, min_periods=1, center=True).mean()
 
 
+def device_expenditure_bias(dates: pd.Series) -> pd.Series:
+    """Per-day kcal to subtract from the device's expenditure estimate."""
+    return np.where(dates >= DEVICE_EXPENDITURE_BIAS_FROM, DEVICE_EXPENDITURE_BIAS_KCAL, 0)
+
+
 def build_diet_frame(diet_df: pd.DataFrame, weight_df: pd.DataFrame, activity_df: pd.DataFrame) -> pd.DataFrame:
     """Logged days with bodyweight-normalised protein and the day's energy
     balance against the wearable's bias-corrected expenditure estimate.
@@ -1913,7 +1921,7 @@ def build_diet_frame(diet_df: pd.DataFrame, weight_df: pd.DataFrame, activity_df
         # Today's device total is still accumulating; leave it out.
         expenditure = expenditure[expenditure["Date"] < pd.Timestamp.today().normalize()]
         data["DeviceExpenditure"] = data["Date"].map(expenditure.groupby("Date")["Calories"].mean())
-    data["Expenditure"] = data["DeviceExpenditure"] - DEVICE_EXPENDITURE_BIAS_KCAL
+    data["Expenditure"] = data["DeviceExpenditure"] - device_expenditure_bias(data["Date"])
     data["Balance"] = data["Calories"] - data["Expenditure"]
     return data.sort_values("Date").reset_index(drop=True)
 
@@ -1941,6 +1949,7 @@ def add_expenditure_overlay(fig: go.Figure, activity_df: pd.DataFrame, date_wind
     expenditure = expenditure[expenditure["Date"] < pd.Timestamp.today().normalize()].sort_values("Date")
     if len(expenditure) < 3:
         return fig
+    expenditure["Calories"] = expenditure["Calories"] - device_expenditure_bias(expenditure["Date"])
     rolling = (
         expenditure.set_index("Date")["Calories"]
         .rolling("7D", min_periods=3, center=True)
@@ -1948,7 +1957,6 @@ def add_expenditure_overlay(fig: go.Figure, activity_df: pd.DataFrame, date_wind
         .reset_index()
     )
     rolling = _diet_window(rolling, date_window)
-    rolling["Calories"] = rolling["Calories"] - DEVICE_EXPENDITURE_BIAS_KCAL
     fig.add_trace(go.Scatter(
         x=rolling["Date"], y=rolling["Calories"], mode="lines", name="Expenditure (device, corrected, 7-day avg)",
         line=dict(color=DIET_EXPENDITURE_COLOR, width=2),
@@ -4111,6 +4119,13 @@ def page_fitbit_data():
             f"Cronometer export covers logged days up to "
             f"{format_display_date(diet_chart_df['Date'].max())}. Drop a newer export into "
             "`cronometer_data/` to extend it."
+        )
+        st.caption(
+            f"Device expenditure is corrected by −{DEVICE_EXPENDITURE_BIAS_KCAL} kcal/day from "
+            f"{format_display_date(DEVICE_EXPENDITURE_BIAS_FROM)} (start of the cut), measured "
+            "against the scale over Oct–Nov 2026. The bias changes between cutting and bulking, "
+            "so re-measure it and update `DEVICE_EXPENDITURE_BIAS_KCAL` / "
+            "`DEVICE_EXPENDITURE_BIAS_FROM` in app.py when the next phase starts."
         )
 
     # ==================================================================
