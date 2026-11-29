@@ -1,0 +1,4 @@
+# Raw reference downloads and the derived cache: large, public, re-creatable with ../../fetch_reference.sh
+*.zip
+*.xlsx
+_cache/
