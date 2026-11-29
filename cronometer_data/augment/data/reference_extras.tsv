@@ -1,0 +1,39 @@
+# Hand corrections to the choline and iodine values of reference foods (per 100 g).
+#
+#   <reference id> <TAB> <nutrient> <TAB> <value, or another reference id to copy from> <TAB> <why>
+#
+# refdb.py borrows these two nutrients across tables automatically (see the README); a line
+# here overrides what it borrowed.  The reference cache rebuilds itself when this file changes.
+#
+# --- seaweed: the UK table's only raw-weight analogue is kombu (440 mg/100 g dried), which is wrong
+#     for every other seaweed by orders of magnitude.  Values scaled from the UK dried figures by dry matter.
+sr:168458	Iodine	240	laver (nori) raw = dried nori 1,470 x 15/91 dry matter
+sr:170496	Iodine	3800	wakame raw = dried wakame 16,830 x 20/88 dry matter
+sr:168457	Iodine	93000	kelp raw = dried kombu 440,670 x 18/87 dry matter
+sr:168456	Iodine	2	Irish moss: not determined in the UK table
+sr:169280	Iodine	2	agar: no data, not a kelp
+sr:170090	Iodine	20	agar, dried: no data, not a kelp
+sr:170091	Iodine	2	spirulina is not a seaweed; no data
+sr:170495	Iodine	20	spirulina, dried: no data
+# --- chocolate: the UK table measures milk chocolate only (51); dark chocolate has almost no milk
+sr:170271	Iodine	5	dark chocolate
+sr:170272	Iodine	5	dark chocolate
+sr:170273	Iodine	5	dark chocolate
+sr:167568	Iodine	5	unsweetened baking chocolate
+# --- pasta: the automatic analogue was fresh egg pasta (36); dried pasta boiled is 4 in the UK table
+sr:172014	Iodine	cofid:11-721	dried pasta, boiled
+sr:168928	Iodine	cofid:11-721	dried pasta, boiled
+sr:169737	Iodine	cofid:11-721	dried pasta, boiled
+sr:169751	Iodine	cofid:11-721	dried pasta, boiled
+# --- paneer: summing the milk it is made from ignores the iodine that leaves with the whey
+fndds:14110050	Iodine	cofid:12-496	halloumi, the nearest measured fresh cheese
+# --- whey protein powders: no iodine data anywhere; left blank (unknown) rather than given a guess
+sr:173177	Iodine	nan	unknown
+sr:173180	Iodine	nan	unknown
+sr:173167	Iodine	nan	unknown
+# --- whey protein powders, choline: the USDA figures (225 / 224 / 82 mg) are imputed from dried whey, not measured.
+#     An isolate has had most of whey's small water-soluble compounds filtered out, so the true value is
+#     probably far lower; left blank (unknown) like its iodine.
+sr:173177	Choline	nan	unknown; USDA value imputed from dried whey
+sr:173180	Choline	nan	unknown; USDA value estimated from a formulation
+sr:173167	Choline	nan	unknown; USDA value imputed

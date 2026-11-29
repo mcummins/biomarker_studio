@@ -8,7 +8,8 @@ from typing import List
 import numpy as np
 import pandas as pd
 
-from refdb import NUTRIENTS
+import refdb
+from refdb import EXTRA, NUTRIENTS
 
 E, P, C, F, NET, FIBER = "Energy (kcal)", "Protein (g)", "Carbs (g)", "Fat (g)", "Net Carbs (g)", "Fiber (g)"
 KEY = ["Caffeine (mg)", FIBER, "Sugars (g)", "Saturated (g)", "Sodium (mg)", "Potassium (mg)", "Calcium (mg)",
@@ -86,6 +87,116 @@ def holdout(b) -> pd.DataFrame:
     out.attrs["rows"] = int(use.sum())
     out.attrs["kcal"] = float(np.nansum(truth[use][:, B.IDX[E]]))
     return out
+
+
+# Reference points for the two extra nutrients (adult men): adequate intake, upper level.
+EXTRA_REFS = {"Choline (mg)": "adequate intake 400 mg (EFSA) / 550 mg (US); upper level 3,500 mg",
+              "Iodine (µg)": "adequate intake 150 µg; upper level 600 µg (EFSA) / 1,100 µg (US)"}
+
+
+def borrow_test(seed: int = 7) -> pd.DataFrame:
+    """How good is a borrowed value?  Hide the measured value of half the foods that have one
+    and borrow it back from the other half, exactly as refdb does for foods with none."""
+    foods, _ = refdb.load()
+    rng = np.random.default_rng(seed)
+    recs = []
+    for col in EXTRA:
+        measured = foods[(foods[col + " from"] == "measured") & foods[col].notna()]
+        measured = measured[~measured["name"].str.contains("seaweed", case=False)]      # 3 foods at up to 440 mg/100 g swamp every sum
+        if col.startswith("Choline"):           # the real case: a UK-table food borrowing from the USDA tables
+            targets = measured[measured["source"] == "sr"]
+            donors = measured[measured["source"] == "fndds"]
+            if len(targets) > 1500:
+                targets = targets.iloc[rng.choice(len(targets), 1500, replace=False)]
+        else:
+            pick = rng.random(len(measured)) < 0.5
+            targets, donors = measured[pick], measured[~pick]
+        est, how = refdb._borrow(targets, donors, col)
+        true = targets[col].to_numpy(dtype=float)
+        named = np.array([h.startswith("~") for h in how])
+        floor = 5.0                                 # ratios mean little for near-zero foods
+        for label, mask in (("close analogue found", named), ("class median used", ~named)):
+            ok = mask & (true >= floor)
+            if ok.sum() < 20:
+                continue
+            ratio = est[ok] / true[ok]
+            recs.append({"nutrient": col, "case": label, "foods": int(ok.sum()), "typical ratio (est/true)": float(np.median(ratio)),
+                         "typical error %": float(np.median(np.abs(ratio - 1)) * 100),
+                         "within a factor of 2": f"{np.mean((ratio > 0.5) & (ratio < 2)) * 100:.0f}%",
+                         "sum of est / sum of true": float(est[ok].sum() / true[ok].sum())})
+    return pd.DataFrame(recs)
+
+
+def extras_section(b, out: pd.DataFrame) -> List[str]:
+    """Choline and iodine: intake, where the numbers come from, and how far to trust them."""
+    L: List[str] = []
+    if EXTRA[0] not in out.columns:
+        return L
+    days = out["Day"].nunique()
+    L.append("## Choline and iodine (not Cronometer columns)\n")
+    L.append("Cronometer's export never carried these two, so every value is rebuilt: choline is measured in the USDA "
+             "tables and iodine in the UK one, and a reference food that lacks one borrows it from its closest analogue "
+             "in the other table (README, *Choline and iodine*). Mean per logged day:\n")
+    supp = (out["Category"] == "Supplements").to_numpy()
+    year = out["Day"].str.slice(0, 4)
+    recs = []
+    for label, mask in [("all logged days", np.ones(len(out), dtype=bool))] + [(y, (year == y).to_numpy()) for y in sorted(year.unique())]:
+        n = out.loc[mask, "Day"].nunique()
+        rec = {"period": label, "days": n}
+        for col in EXTRA:
+            v = out[col].fillna(0).to_numpy()
+            rec[col + " food"] = v[mask & ~supp].sum() / n
+            rec[col + " supplements"] = v[mask & supp].sum() / n
+        recs.append(rec)
+    L.append(_table(pd.DataFrame(recs), "{:.0f}"))
+    L.append("")
+    for col in EXTRA:
+        L.append(f"- {col}: {EXTRA_REFS[col]}.")
+    L.append("\nHow solid the totals are - share of each total by where the row's value came from:\n")
+    prov = {}
+    for k, col in enumerate(EXTRA):
+        tag = col.rsplit(" (", 1)[0] + " from"
+        tot = out[col].sum()
+        prov[col] = (out.groupby(out[tag].replace("", "no value"))[col].sum() / tot * 100)
+    order = ["label", "measured", "ingredients", "recipe", "analogue", "typical"]
+    meaning = {"label": "typed in from the pack (labels.csv)", "measured": "measured for the matched reference food itself",
+               "ingredients": "summed over a mixed dish's ingredient list", "recipe": "summed over one of your recipes' ingredients",
+               "analogue": "borrowed from the closest food in the other table", "typical": "the food class's median - no close analogue"}
+    L.append(_table(pd.DataFrame([{"source": o, **{c: float(prov[c].get(o, 0.0)) for c in EXTRA}, "meaning": meaning[o]} for o in order]), "{:.0f}%"))
+    L.append("")
+    not_food = out["Food Name"].map(lambda f: b.food_map.get(f, {}).get("kind") in ("supplement", "ignore")).to_numpy()
+    blank = out[out[EXTRA].isna().all(axis=1) & ~supp & ~not_food & (out[E].fillna(0) > 0)]
+    if len(blank):
+        top = blank.groupby("Food Name")[E].sum().sort_values(ascending=False)
+        L.append(f"No value at all for {len(blank)} food rows ({blank[E].sum() / out[E].fillna(0).sum() * 100:.1f}% of calories), "
+                 "counted as zero in the totals: " + "; ".join(f"{f} ({k:.0f} kcal)" for f, k in top.head(5).items()) + ".\n")
+    for col in EXTRA:
+        g = out.groupby("Food Name").agg(rows=("Day", "size"), total=(col, "sum")).sort_values("total", ascending=False).head(10).reset_index()
+        g["per day"] = g["total"] / days
+        g["share"] = (g["total"] / out[col].sum() * 100).map("{:.0f}%".format)
+        g["Food Name"] = g["Food Name"].str.slice(0, 70)
+        L.append(f"Largest sources of {col.rsplit(' (', 1)[0].lower()}:\n")
+        L.append(_table(g.rename(columns={"Food Name": "food"})[["food", "rows", "per day", "share"]], "{:.1f}"))
+        L.append("")
+    try:
+        bt = borrow_test()
+    except Exception as exc:               # the summary is still useful without it
+        bt = pd.DataFrame()
+        L.append(f"(borrowing test skipped: {exc})\n")
+    if len(bt):
+        L.append("How good is a borrowed value? Half the foods with a measured value had it hidden and borrowed back "
+                 "(iodine: within the UK table; choline: USDA generic foods from the USDA mixed-dish table). Foods under 5 units per 100 g are left out.\n")
+        L.append(_table(bt, "{:.2f}"))
+        L.append("\nA single borrowed value is rough - typically 15-20% out when a close analogue exists, about 50% when only the "
+                 "class median is available - and the totals lean on the foods with measured values and close analogues.\n")
+    L.append("Things these two totals cannot know:\n")
+    L.append("- **Milk iodine moves with season and farm practice.** The values used are about 36-40 µg/100 g (measured US milk) and "
+             "30 µg/100 g for UK-table items; Irish surveys range from about 22 (all-island retail, 2014-15) to 48 (Northern Irish creameries, 2013-14).")
+    L.append("- **Fish iodine varies several-fold by species** (haddock and cod are high; salmon, tuna and prawns low), so a wrong species matters more than anything else here.")
+    L.append("- **Whey protein isolate has no value for either nutrient.** The USDA figure for its choline (225 mg/100 g) is imputed from dried whey, "
+             "which an isolate has had filtered out; it is left blank rather than guessed (`data/reference_extras.tsv`).")
+    L.append("- **Salt is treated as not iodised** (the norm for salt on sale in Ireland and the UK), and seaweed carries hand-set values.\n")
+    return L
 
 
 def write(b, out: pd.DataFrame) -> str:
@@ -191,6 +302,8 @@ def write(b, out: pd.DataFrame) -> str:
         if len(big):
             L.append(_table(big.reset_index().rename(columns={"index": "food"})[["food", "kcal", "protein_x", "net_carbs_x", "fat_x"]], "{:.2f}"))
         L.append("")
+
+    L += extras_section(b, out)
 
     # --- to-do list ----------------------------------------------------------------------------
     L.append("## Biggest remaining soft spots\n")

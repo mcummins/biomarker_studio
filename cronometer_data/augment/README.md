@@ -4,7 +4,7 @@ Cronometer's current `servings.csv` export lists what was eaten but not what was
 totals under-count every nutrient that a food's record happens to lack (label-only branded foods,
 custom meals such as DropChef). This folder rebuilds a full per-food nutrient table: the same 52 nutrient
 columns as the 2025 detailed export, for every diary entry, with a note of where each row's numbers came
-from and how far to trust them.
+from and how far to trust them. It also adds two nutrients Cronometer's export never had: choline and iodine.
 
 ## Re-running after a new export
 
@@ -35,8 +35,8 @@ The scripts need only what the app already uses (pandas, numpy, PyYAML) plus pop
 
 | file | what it is |
 |---|---|
-| `servings_augmented.csv` | One row per diary entry, **same rows and order as `servings.csv`**. The first 58 columns are exactly the old detailed-export layout (so code written for that file reads this one); then `grams`, `grade`, `source`, `match`, `kcal_source`, `cells_from_cronometer`, `cells_filled`. |
-| `daily_augmented.csv` | Per-day totals of the above, plus the share of that day's calories at each grade - use it to drop or down-weight shaky days. |
+| `servings_augmented.csv` | One row per diary entry, **same rows and order as `servings.csv`**. The first 58 columns are exactly the old detailed-export layout (so code written for that file reads this one); then `grams`, `grade`, `source`, `match`, `kcal_source`, `cells_from_cronometer`, `cells_filled`, and last `Choline (mg)`, `Iodine (µg)`, `Choline from`, `Iodine from`. |
+| `daily_augmented.csv` | Per-day totals of the above (choline and iodine included), plus the share of that day's calories at each grade - use it to drop or down-weight shaky days. |
 | `daily_comparison.csv` | Long table: date, nutrient, Cronometer's daily total, augmented total, difference. |
 | `food_resolution.csv` | One row per food: how it was resolved, its calories, any macro correction applied. Sorted by calories - the to-do list. |
 | `report.md` | Coverage, reconciliation against Cronometer, a hold-out accuracy test, assumptions. |
@@ -82,6 +82,33 @@ Each stage only uses the next when the previous one has nothing.
    Then macros: where a printed meal contains exactly one food with unknown macros, the meal total
    gives them exactly ("clean meals", solved repeatedly); the rest get a per-food multiplier fitted so
    meals and days add up, staying as close to 1 as the totals allow.
+
+## Choline and iodine
+
+Neither was ever a column in Cronometer's export, so nothing here comes from Cronometer and the A-E grade
+says nothing about them. They sit after the old layout and never affect the 52 columns.
+
+- **Where the values come from.** Choline is measured in the USDA tables and iodine in the UK one; no
+  table has both. When the reference tables are built (`refdb.py`), every reference food that lacks one
+  borrows it from its closest analogue in the other table: the same kind of food, a similar name (the
+  leading word counts most: "Haddock, ...") and a similar calorie density, corrected for water content.
+  With no convincing analogue it gets the median of its food class. USDA mixed dishes get iodine summed
+  over their ingredient lists instead.
+- **How a diary row gets them.** From `data/labels.csv` where a label states them (the multivitamin's
+  iodine), otherwise from the row's reference match or recipe ingredients, for the same amount of the
+  reference food that the row's other nutrients were scaled to. Rows whose numbers are all Cronometer's
+  own (grade A) had never needed a reference match before; they now use one for these two columns only.
+- **`Choline from` / `Iodine from`** say how solid each value is, best first: `label`, `measured` (in the
+  reference table itself), `ingredients`, `recipe`, `analogue` (borrowed), `typical` (class median).
+  `output/report.md` shows how much of each total rests on which, and a test of how good a borrowed value is.
+- **Correcting one.** A wrong value for a reference food goes in `data/reference_extras.tsv` (one line:
+  reference id, nutrient, value per 100 g or another reference id); the reference cache rebuilds itself.
+  A wrong *match* for a diary food goes in `data/curation.tsv` as before. Writing `nan` as the value
+  leaves a food blank on purpose (whey protein powders: no data).
+- **Read the totals as rough.** Iodine in milk moves with season and farm practice, and fish differs
+  several-fold by species, so the daily iodine figure is good to perhaps 30%. Salt is treated as not
+  iodised. After adding new foods, check the largest contributors in the report: a namesake match
+  ("Easter Egg Pots" matched to eggs) shows up there first.
 
 `diagnose.py` is the investigation tool behind several label values: it uses Cronometer's daily totals to
 back out what Cronometer has stored for a food eaten often enough.
@@ -131,6 +158,7 @@ fetch_reference.sh  re-download the reference datasets
 data/curation.tsv   hand matches (edit this)       data/food_map.csv  resolved matches (generated + supplements)
 data/labels.csv     label values                   data/recipes.yaml  recipes
 data/dropchef_pages.csv  what DropChef publishes for each logged dish
+data/reference_extras.tsv  hand corrections to reference foods' choline and iodine
 data/reference/     raw downloads + cache (git-ignored)
 ```
 
@@ -147,3 +175,5 @@ data/reference/     raw downloads + cache (git-ignored)
 - Days without a diary PDF have less certain per-entry calories. The day total is still right.
 - The oxalate, phytate, soluble/insoluble fibre and individual fatty-acid columns of the daily summary are
   not rebuilt per food (the old servings export never had them).
+- **Choline and iodine** have no Cronometer total to check against, and whey protein isolate has no value
+  for either (see *Choline and iodine*).

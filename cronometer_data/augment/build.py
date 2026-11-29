@@ -8,7 +8,8 @@ diary PDFs and the daily summary, and writes to ``augment/output/``:
 
     servings_augmented.csv   one row per diary entry, all 52 nutrient columns
                              (same layout as the old detailed export) plus
-                             where each row's numbers came from
+                             where each row's numbers came from, and choline
+                             and iodine, which Cronometer never exported
     daily_augmented.csv      per-day totals of the augmented rows
     daily_comparison.csv     augmented vs Cronometer's own daily totals
     food_resolution.csv      one row per food: how it was resolved - the
@@ -47,7 +48,7 @@ warnings.filterwarnings("ignore", category=RuntimeWarning, message=".*encountere
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # sibling modules, even under `python -I`
 import inputs
 import refdb
-from refdb import AMINO, NUTRIENTS
+from refdb import AMINO, EXTRA, NUTRIENTS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
@@ -73,6 +74,9 @@ BRANDS_IN_REFERENCE = {"heinz", "kellogg's", "kellogg’s", "nabisco", "hostess"
                        "wonderful", "emerald", "deluxe", "sorrento", "parma", "olympus", "vigo", "manhattan"}
 IDX = {n: i for i, n in enumerate(NUTRIENTS)}
 NAN = np.full(len(NUTRIENTS), np.nan)
+# Choline and iodine ride alongside the 52 Cronometer columns (see refdb.EXTRA and Build.extras).
+XNAN = np.full(len(EXTRA), np.nan)
+EXTRA_FROM = [c.rsplit(" (", 1)[0] + " from" for c in EXTRA]          # "Choline from", "Iodine from"
 
 
 def vec(series_or_dict) -> np.ndarray:
@@ -206,6 +210,46 @@ class Reference:
             parts.append(v)
         return chain(parts), "; ".join(names)
 
+    @staticmethod
+    def _extra_rank(how: str) -> Tuple[int, str]:
+        """How far to trust a reference food's choline / iodine value, best first."""
+        if how.startswith("~"):
+            return 2, "analogue"
+        if how.startswith("typical"):
+            return 3, "typical"
+        if how == "ingredients":
+            return 1, "ingredients"
+        return 0, "measured"            # measured, or set by hand in data/reference_extras.tsv
+
+    def extra(self, spec: str) -> Tuple[np.ndarray, List[str]]:
+        """Choline and iodine per 100 g for a 'ref | ref' chain or a '0.6*ref + 0.4*ref' mix,
+        and how each value was obtained.  Along a chain, a measured value beats a borrowed one."""
+        best, rank, label = XNAN.copy(), [9] * len(EXTRA), [""] * len(EXTRA)
+        for alt in [s.strip() for s in spec.split("|") if s.strip()]:
+            vals, seen = np.zeros(len(EXTRA)), np.zeros(len(EXTRA), dtype=bool)
+            lead, ranks, names, total = [-1.0] * len(EXTRA), [0] * len(EXTRA), [""] * len(EXTRA), 0.0
+            for term in alt.split("+"):
+                term, w = term.strip(), 1.0
+                if "*" in term:
+                    a, term = term.split("*", 1)
+                    w, term = float(a), term.strip()
+                if term not in self.by_ref.index:
+                    raise KeyError(f"unknown reference '{term}'")
+                row = self.by_ref.loc[term]
+                for k, col in enumerate(EXTRA):
+                    if pd.notna(row[col]):
+                        part = float(row[col]) * w
+                        vals[k] += part
+                        seen[k] = True
+                        if part > lead[k]:          # a mix is described by the part that supplies most of it
+                            lead[k] = part
+                            ranks[k], names[k] = self._extra_rank(str(row[col + " from"]))
+                total += w
+            for k in range(len(EXTRA)):
+                if seen[k] and ranks[k] < rank[k]:
+                    best[k], rank[k], label[k] = vals[k] / total, ranks[k], names[k]
+        return best, label
+
     _UNIT_WORDS = [("tablespoon", r"tbsp|tablespoon"), ("tbsp", r"tbsp|tablespoon"), ("teaspoon", r"tsp|teaspoon"),
                    ("tsp", r"tsp|teaspoon"), ("cup", r"\bcup"), ("slice", r"slice"), ("small", r"small"),
                    ("medium", r"medium"), ("large", r"large"), ("sandwich", r"sandwich"), ("bagel", r"bagel"),
@@ -300,6 +344,22 @@ def load_labels() -> Dict[str, Dict[str, np.ndarray]]:
     return out
 
 
+def load_label_extras() -> Dict[str, Dict[str, np.ndarray]]:
+    """The choline / iodine rows of labels.csv, per one logged unit (same conventions as ``load_labels``)."""
+    out: Dict[str, Dict[str, np.ndarray]] = {}
+    if not os.path.exists(LABELS_CSV):
+        return out
+    short = {n.rsplit(" (", 1)[0].lower(): k for k, n in enumerate(EXTRA)}
+    short.update({n.lower(): k for k, n in enumerate(EXTRA)})
+    with open(LABELS_CSV, newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(line for line in fh if not line.lstrip().startswith("#")):
+            k = short.get((row.get("nutrient") or "").strip().lower())
+            if not row.get("food") or k is None or (row.get("value") or "").strip() == "":
+                continue
+            out.setdefault(row["food"], {}).setdefault(row["unit"], XNAN.copy())[k] = float(row["value"])
+    return out
+
+
 def load_recipes() -> Dict[str, dict]:
     if not os.path.exists(RECIPES_YAML):
         return {}
@@ -343,6 +403,7 @@ class Build:
         self.ref = Reference()
         self.food_map = load_food_map()
         self.labels = load_labels()
+        self.label_extras = load_label_extras()
         self.recipes = load_recipes()
         self.notes: List[str] = []
         self.category = self.rows.groupby("Food Name")["Category"].first().to_dict()
@@ -459,6 +520,73 @@ class Build:
             return prof["v100"] / 100.0
         return None
 
+    def food_extra_per_gram(self, food: str, _depth: int = 0) -> np.ndarray:
+        """Choline and iodine per gram of a food named in a recipe: label values, else its reference profile."""
+        lab = self.label_extras.get(food, {})
+        x = lab["g"].copy() if "g" in lab else XNAN.copy()
+        if np.isnan(x).any() and self.food_map.get(food, {}).get("kind") not in ("supplement", "ignore") and _depth < 4:
+            prof = self.profile(food, _depth=_depth + 1)
+            if prof is not None:
+                if prof["how"] == "recipe":
+                    y = prof["recipe_total_x"] / prof["recipe_grams"]
+                else:
+                    y = self.ref.extra(prof["spec"])[0] / 100.0
+                x = np.where(np.isnan(x), y, x)
+        return x
+
+    def extras(self, out: pd.DataFrame) -> pd.DataFrame:
+        """Add choline and iodine to every row.
+
+        Cronometer never exported these, so nothing here comes from its own
+        records: a row takes label values where labels.csv has them, otherwise
+        the values of the food's reference match (or its recipe's ingredients),
+        for as much of that reference food as the row's calories stand for -
+        the same amount the other nutrients were scaled to.  ``Choline from``
+        / ``Iodine from`` say how solid each number is: label, recipe,
+        measured (in the reference table itself), ingredients (summed over a
+        mixed dish's ingredient list), analogue (borrowed from the closest
+        food in another table) or typical (the food class's median)."""
+        out = out.copy()
+        stats = self.food_stats().set_index("food")
+        n = len(out)
+        X = np.full((n, len(EXTRA)), np.nan)
+        how = np.full((n, len(EXTRA)), "", dtype=object)
+        for pos, (food, unit, qty, grams, kcal) in enumerate(zip(out["Food Name"], out["unit"], out["qty"],
+                                                                out["grams"].to_numpy(dtype=float), out[E].to_numpy(dtype=float))):
+            lab = self.label_extras.get(food, {})
+            x = lab[unit] * qty if unit in lab else (lab["g"] * grams if ("g" in lab and not np.isnan(grams)) else None)
+            if x is not None:
+                known = ~np.isnan(x)
+                X[pos, known], how[pos, known] = x[known], "label"
+            if self.food_map.get(food, {}).get("kind", "") in ("supplement", "ignore") or not np.isnan(X[pos]).any():
+                continue
+            dens = stats.at[food, "kcal_100g"] if food in stats.index else np.nan
+            prof = self.profile(food, None if np.isnan(dens) else float(dens))
+            if prof is None:
+                continue
+            if prof["how"] == "recipe":
+                k_rec = prof.get("published_kcal") or g(prof["recipe_total"], E)
+                scale = kcal / k_rec if (not np.isnan(kcal) and kcal > 0 and k_rec and k_rec > 0) else qty
+                y, label = prof["recipe_total_x"] * scale, ["recipe"] * len(EXTRA)
+            else:
+                x100, label = self.ref.extra(prof["spec"])
+                ref_k = g(prof["v100"], E)
+                by_kcal = not np.isnan(kcal) and kcal >= 5 and ref_k >= 15
+                if by_kcal and (prof["basis"] != "grams" or np.isnan(grams)):
+                    amount = implied_grams(kcal, ref_k, None if np.isnan(grams) else grams)[0]
+                elif not np.isnan(grams):
+                    amount = grams
+                else:
+                    continue
+                y = x100 * amount / 100.0
+            fill = np.isnan(X[pos]) & ~np.isnan(y)
+            X[pos, fill] = y[fill]
+            how[pos, fill] = np.array(label, dtype=object)[fill]
+        for k, col in enumerate(EXTRA):
+            out[col] = X[:, k]
+            out[EXTRA_FROM[k]] = how[:, k]
+        return out
+
     def _recipe_profile(self, key: str, depth: int) -> Optional[dict]:
         rec = self.recipes.get(key)
         if not rec:
@@ -474,15 +602,18 @@ class Build:
                     continue
                 v100, _ = self.ref.vector(aliases[ing["i"]])
                 per_g = v100 / 100.0
+                x_g = self.ref.extra(aliases[ing["i"]])[0] / 100.0
             elif "ref" in ing:
                 v100, _ = self.ref.vector(ing["ref"])
                 per_g = v100 / 100.0
+                x_g = self.ref.extra(ing["ref"])[0] / 100.0
             else:
                 per_g = self.food_per_gram(ing["food"], depth)
                 if per_g is None:
                     self.notes.append(f"recipe '{key}': no data for ingredient '{ing['food']}'")
                     continue
-            items.append({"v": per_g * grams, "role": str(ing.get("role", "")).upper(), "g": grams})
+                x_g = self.food_extra_per_gram(ing["food"], depth)
+            items.append({"v": per_g * grams, "role": str(ing.get("role", "")).upper(), "g": grams, "x": x_g * grams})
         if not items:
             return None
         target = rec.get("target") or {}
@@ -493,7 +624,9 @@ class Build:
         total[blank] = np.nan
         grams = sum(it["g"] for it in items)
         v100 = total / grams * 100.0
-        return {"v100": v100, "how": "recipe", "match": f"recipe: {len(items)} ingredients" + (" (scaled to published macros)" if target else ""),
+        xs = np.vstack([it["x"] for it in items])
+        total_x = np.where(np.isnan(xs).all(axis=0), np.nan, np.nansum(xs, axis=0))
+        return {"v100": v100, "recipe_total_x": total_x, "how": "recipe", "match": f"recipe: {len(items)} ingredients" + (" (scaled to published macros)" if target else ""),
                 "conf": rec.get("conf", "medium"), "recipe_total": total, "recipe_grams": grams,
                 "per": rec.get("per", "serving"), "fixed": bool(rec.get("fixed")),
                 "published_kcal": float(target["kcal"]) if target.get("kcal") else None,
@@ -558,6 +691,12 @@ class Build:
                 if not np.isnan(k_old) and k_old > 5 and abs(kcal / k_old - 1.0) > 0.03:
                     base = base * (kcal / k_old)
                     how += "; rescaled to this entry's calories"
+            if base is not None and src == "cronometer" and food in self.labels:
+                lab = self.labels[food]
+                extra = lab[unit] * qty if unit in lab else (lab["g"] * grams if ("g" in lab and not np.isnan(grams)) else None)
+                if extra is not None and (np.isnan(base) & ~np.isnan(extra)).any():
+                    base = np.where(np.isnan(base), extra, base)
+                    how += "; label values for cells Cronometer leaves blank"
             if base is not None:
                 if np.isnan(g(base, E)) and not np.isnan(kcal) and src == "label":
                     base[IDX[E]] = kcal
@@ -686,6 +825,8 @@ class Build:
                     if prof is not None and g(prof["v100"], E) >= 15:
                         v = prof["v100"] * (implied_grams(share, g(prof["v100"], E), None)[0] / 100.0)
                         v[IDX[E]] = share
+                        had = out.loc[i, cols].to_numpy(dtype=float)          # e.g. a label's caffeine figure
+                        v = np.where(np.isnan(had), v, had)
                         out.loc[i, cols] = v
                         out.at[i, "source"], out.at[i, "match"] = prof["how"], prof["match"] + "; calories = share of the day's unexplained total"
                         out.at[i, "match_conf"] = "low"
@@ -937,7 +1078,12 @@ class Build:
         # 1. servings, in the old detailed-export layout plus provenance columns
         cols = ["Day", "Time", "Group", "Food Name", "Amount"] + NUTRIENTS + ["Category"]
         extra = ["grams", "grade", "source", "match", "kcal_source", "cells_from_cronometer", "cells_filled"]
+        if EXTRA[0] in out.columns:                   # choline and iodine go last, after the old layout
+            extra += EXTRA + EXTRA_FROM
+            out[EXTRA] = out[EXTRA].clip(lower=0)
         sv = out.rename(columns={"kcal_src": "kcal_source", "cells_cronometer": "cells_from_cronometer"})
+        if EXTRA[0] in sv.columns:
+            sv[EXTRA] = sv[EXTRA].round(2)
         sv.loc[sv["kcal_source"] == "", "kcal_source"] = "estimated"
         sv[NUTRIENTS] = sv[NUTRIENTS].clip(lower=0).round(3)
         sv["grams"] = sv["grams"].round(1)
@@ -953,6 +1099,8 @@ class Build:
         day["rows"] = out.groupby("Day").size()
         day["rows_calories_from_cronometer"] = out.assign(x=out["kcal_src"].isin(["export", "pdf"])).groupby("Day")["x"].sum()
         day[NUTRIENTS] = day[NUTRIENTS].round(2)
+        if EXTRA[0] in out.columns:
+            day[EXTRA] = out.groupby("Day")[EXTRA].sum(min_count=1).round(1)
         paths["daily"] = os.path.join(OUT, "daily_augmented.csv")
         day.reset_index().rename(columns={"Day": "Date"}).to_csv(paths["daily"], index=False)
         # 3. side by side with Cronometer's own daily totals
@@ -1022,7 +1170,7 @@ def _fit_to_target(items: List[dict], target: dict) -> List[dict]:
     out = []
     for it in items:
         k = scale[roles.index(it["role"])] if it["role"] in roles else 1.0
-        out.append({"v": it["v"] * k, "role": it["role"], "g": it["g"] * k})
+        out.append({"v": it["v"] * k, "role": it["role"], "g": it["g"] * k, "x": it.get("x", XNAN) * k})
     return out
 
 
@@ -1031,6 +1179,7 @@ def main() -> int:
     out = b.resolve()
     out = b.fit_days(out)
     out = b.calibrate_macros(out)
+    out = b.extras(out)
     paths = b.write(out)
     import report
     paths["report"] = report.write(b, b.final)

@@ -14,8 +14,11 @@ servings export:
     cofid:<code>     UK McCance & Widdowson  UK/Irish foods; no caffeine or
                                              amino acids
 
-``load()`` caches the merged table next to the raw files; delete
-``data/reference/_cache`` to rebuild it.
+Choline and iodine ride alongside (``EXTRA``): no table has both, so each
+food borrows the one it lacks from its closest analogue in another table.
+
+``load()`` caches the merged table next to the raw files; it rebuilds itself
+when ``data/reference_extras.tsv`` changes, or delete ``data/reference/_cache``.
 """
 from __future__ import annotations
 
@@ -55,6 +58,14 @@ NUTRIENTS = [
 ]
 AMINO = ["Cystine (g)", "Histidine (g)", "Isoleucine (g)", "Leucine (g)", "Lysine (g)", "Methionine (g)",
          "Phenylalanine (g)", "Threonine (g)", "Tryptophan (g)", "Tyrosine (g)", "Valine (g)"]
+# Nutrients Cronometer's servings export never carried.  They ride alongside the
+# 52 columns above (never inside them, so the old layout stays intact).  No single
+# table has both: choline is measured in the USDA tables, iodine in the UK one, so
+# each reference food borrows the one it lacks from its closest analogue (see
+# ``_impute_extras``); ``<nutrient> from`` records where each value came from.
+EXTRA = ["Choline (mg)", "Iodine (µg)"]
+EXTRA_FROM = [c + " from" for c in EXTRA]
+FDC_EXTRA_NUTRIENTS = {1180: "Choline (mg)", 1100: "Iodine (µg)"}
 
 # FDC nutrient id -> Cronometer column (1:1 mappings).
 FDC_DIRECT = {
@@ -96,7 +107,7 @@ def _derive(wide: pd.DataFrame) -> pd.DataFrame:
         return wide[name] if name in wide.columns else pd.Series(np.nan, index=wide.index)
 
     out = pd.DataFrame(index=wide.index)
-    for c in NUTRIENTS:
+    for c in NUTRIENTS + EXTRA:
         out[c] = col(c)
     out["Energy (kcal)"] = out["Energy (kcal)"].fillna(col("_kcal_atwater_specific")).fillna(col("_kcal_atwater_general"))
     out["Vitamin D (IU)"] = col("_vitd_iu").fillna(col("_vitd_ug") * 40.0)
@@ -116,7 +127,7 @@ def _derive(wide: pd.DataFrame) -> pd.DataFrame:
 
 
 def _fdc_wide(food_nutrient: pd.DataFrame) -> pd.DataFrame:
-    keep = {**FDC_DIRECT, **FDC_EXTRA}
+    keep = {**FDC_DIRECT, **FDC_EXTRA, **FDC_EXTRA_NUTRIENTS}
     fn = food_nutrient[food_nutrient["nutrient_id"].isin(keep)].copy()
     fn["col"] = fn["nutrient_id"].map(keep)
     wide = fn.pivot_table(index="fdc_id", columns="col", values="amount", aggfunc="first")
@@ -148,7 +159,7 @@ def _load_fndds(sr_foods: pd.DataFrame, ndb_map: pd.Series) -> Tuple[pd.DataFram
     nutr = _zip_csv(z, "nutrient.csv")
     # FNDDS keys nutrients by legacy number; several ids can share one number,
     # so prefer the ids this module knows about.
-    known = {**FDC_DIRECT, **FDC_EXTRA}
+    known = {**FDC_DIRECT, **FDC_EXTRA, **FDC_EXTRA_NUTRIENTS}
     nbr_to_id: Dict[int, int] = {}
     for i, n in zip(nutr["id"], nutr["nutrient_nbr"]):
         if pd.isna(n):
@@ -175,7 +186,7 @@ def _load_fndds(sr_foods: pd.DataFrame, ndb_map: pd.Series) -> Tuple[pd.DataFram
     inp = _zip_csv(z, "input_food.csv")
     code_to_fdc = {int(c): int(i) for i, c in zip(foods.index, foods["food_code"])}
     sr_by_fdc = sr_foods.assign(_fdc=sr_foods["ref"].str[3:].astype(int)).set_index("_fdc")
-    cols = FNDDS_MISSING + ["Protein (g)", "Carbs (g)", "Fat (g)", "Energy (kcal)"]
+    cols = FNDDS_MISSING + ["Iodine (µg)", "Protein (g)", "Carbs (g)", "Fat (g)", "Energy (kcal)"]
     memo: Dict[int, Optional[pd.Series]] = {}
 
     def per100(fdc_id: int, depth: int = 0) -> Optional[pd.Series]:
@@ -228,7 +239,7 @@ def _load_fndds(sr_foods: pd.DataFrame, ndb_map: pd.Series) -> Tuple[pd.DataFram
             foods.at[fdc, "Starch (g)"] = vec["Starch (g)"] * s_carb
         if pd.notna(vec["Trans-Fats (g)"]) and pd.notna(s_fat):
             foods.at[fdc, "Trans-Fats (g)"] = vec["Trans-Fats (g)"] * s_fat
-        for c in ("Manganese (mg)", "B5 (Pantothenic Acid) (mg)"):
+        for c in ("Manganese (mg)", "B5 (Pantothenic Acid) (mg)", "Iodine (µg)"):
             if pd.notna(vec[c]) and pd.notna(s_kcal):
                 foods.at[fdc, c] = vec[c] * s_kcal
     port = _zip_csv(z, "food_portion.csv")
@@ -242,7 +253,7 @@ def _load_fndds(sr_foods: pd.DataFrame, ndb_map: pd.Series) -> Tuple[pd.DataFram
 def _load_ff() -> Tuple[pd.DataFrame, pd.DataFrame]:
     z = zipfile.ZipFile(FF_ZIP)
     data = json.loads(z.read(z.namelist()[0]))["FoundationFoods"]
-    keep = {**FDC_DIRECT, **FDC_EXTRA}
+    keep = {**FDC_DIRECT, **FDC_EXTRA, **FDC_EXTRA_NUTRIENTS}
     rows, ports = [], []
     for f in data:
         rec = {"ref": "ff:%d" % f["fdcId"], "name": f["description"], "source": "ff",
@@ -354,7 +365,8 @@ def _load_cofid() -> pd.DataFrame:
                      ("Vitamin C (mg)", "Vitamin C (mg)")]:
         out[dst] = n(vit, src).reindex(out.index)
     out["Vitamin D (IU)"] = (n(vit, "Vitamin D (µg)") * 40.0).reindex(out.index)
-    for c in NUTRIENTS:
+    out["Iodine (µg)"] = n(inorg, "Iodine (µg)").reindex(out.index)      # "N" (not determined) stays blank
+    for c in NUTRIENTS + EXTRA:
         if c not in out.columns:
             out[c] = np.nan
     out["source"] = "cofid"
@@ -434,30 +446,174 @@ def food_class(source: str, group) -> str:
     return "other"
 
 
+# --- choline and iodine: borrowing across tables ---------------------------------
+# Which classes may stand in for one another when a value is borrowed.
+_COMPAT = {
+    "dairy": {"dairy", "egg", "fat"}, "egg": {"egg", "dairy", "mixed"}, "meat": {"meat", "sausage"}, "sausage": {"sausage", "meat"},
+    "poultry": {"poultry"}, "fish": {"fish"}, "veg": {"veg"}, "legume": {"legume", "veg"}, "nut": {"nut"},
+    "fruit": {"fruit", "beverage"}, "beverage": {"beverage", "alcohol", "fruit", "dairy"}, "alcohol": {"alcohol", "beverage"},
+    "baked": {"baked", "sweet", "snack", "grain"}, "sweet": {"sweet", "baked"}, "snack": {"snack", "baked", "sweet", "nut", "veg"},
+    "grain": {"grain", "cereal", "baked"}, "cereal": {"cereal", "grain"}, "fat": {"fat"}, "spice": {"spice", "veg"},
+    "soup_sauce": {"soup_sauce", "mixed"},
+}
+# USDA names lead with the food group ("Fish, cod, ..."); the UK table leads with the food.
+_GENERIC_HEAD = re.compile(r"^(fish|crustaceans|mollusks|beverages|snacks|candies|seeds|nuts|spices),\s*", re.I)
+EXTRAS_TSV = os.path.join(HERE, "data", "reference_extras.tsv")
+BORROW_MIN_SCORE = 0.25       # with the same leading word (after its 1.5x weight)
+BORROW_OTHER_LEAD = 0.50      # with a different leading word
+
+
+def _borrow(targets: pd.DataFrame, donors: pd.DataFrame, col: str) -> Tuple[np.ndarray, List[str]]:
+    """``col`` for each target food, taken from its closest analogue among ``donors``.
+
+    The analogue must be the same kind of food (``_COMPAT``) with a similar name
+    and calorie density; its value is corrected for a different water content
+    (dried vs fresh, raw vs cooked).  Without a convincing analogue the food
+    gets the typical (median) value of its class.  Returns the values and,
+    for each, where it came from (``~<ref>`` or ``typical <class>``)."""
+    donors = donors[donors[col].notna() & donors["Energy (kcal)"].notna()].reset_index(drop=True)
+    idx = Index(donors)
+    dval = donors[col].to_numpy(dtype=float)
+    dwater = donors["Water (g)"].to_numpy(dtype=float)
+    dref = donors["ref"].to_numpy()
+    typical = donors.groupby("cls")[col].median().to_dict()
+    overall = float(np.median(dval))
+    vals, how = [], []
+    for name, kcal, cls, water in zip(targets["name"], targets["Energy (kcal)"], targets["cls"], targets["Water (g)"]):
+        query = _GENERIC_HEAD.sub("", str(name))
+        sim = idx._scores(query, kcal if pd.notna(kcal) and kcal > 0 else None, None, strict=True)
+        allowed = _COMPAT.get(cls)
+        if sim is not None and allowed:
+            sim = np.where(np.isin(idx.cls, list(allowed)), sim, 0.0)
+        i = -1
+        if sim is not None:
+            # The leading word names the food ("Haddock, ...", "Milk, ..."), so an analogue that leads
+            # with the same word is trusted on a modest score; any other needs a strong one
+            # (otherwise tap water borrows from "drinking chocolate").
+            same_lead = idx._first_arr.get(tokens(query)[0])
+            if same_lead is not None and 1.5 * sim[same_lead].max() >= BORROW_MIN_SCORE:
+                i = int(same_lead[np.argmax(sim[same_lead])])
+            elif sim.max() >= BORROW_OTHER_LEAD:
+                i = int(np.argmax(sim))
+        if i >= 0:
+            v = dval[i]
+            if pd.notna(water) and pd.notna(dwater[i]) and water < 99 and dwater[i] < 99:
+                r = (100.0 - water) / (100.0 - dwater[i])
+                if r < 0.8 or r > 1.25:
+                    v *= float(np.clip(r, 1 / 3, 3.0))
+            vals.append(v)
+            how.append("~" + str(dref[i]))
+        else:
+            vals.append(typical.get(cls, overall))
+            how.append("typical " + cls)
+    return np.array(vals, dtype=float), how
+
+
+def _fill_extra(frame: pd.DataFrame, donors: pd.DataFrame, col: str) -> None:
+    """Fill the blanks of ``col`` in ``frame`` in place, recording provenance in ``<col> from``."""
+    tag = col + " from"
+    if tag not in frame.columns:
+        frame[tag] = np.where(frame[col].notna(), "measured", "")
+    blank = frame[col].isna() & frame["Energy (kcal)"].notna()
+    if blank.any():
+        vals, how = _borrow(frame[blank], donors, col)
+        frame.loc[blank, col] = vals
+        frame.loc[blank, tag] = how
+
+
+def _extras_overrides() -> List[Tuple[str, str, str, str]]:
+    """data/reference_extras.tsv: ref <TAB> nutrient <TAB> value per 100 g, or another ref <TAB> note."""
+    rows = []
+    if os.path.exists(EXTRAS_TSV):
+        with open(EXTRAS_TSV, encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip() or line.lstrip().startswith("#"):
+                    continue
+                parts = [p.strip() for p in line.rstrip("\n").split("\t")] + ["", ""]
+                rows.append((parts[0], parts[1], parts[2], parts[3]))
+    return rows
+
+
+def _apply_overrides(frame: pd.DataFrame, lookup: Dict[str, pd.Series]) -> None:
+    short = {c.rsplit(" (", 1)[0].lower(): c for c in EXTRA}
+    pos = {r: i for i, r in zip(frame.index, frame["ref"])}
+    for ref, nutrient, value, _note in _extras_overrides():
+        col = short.get(nutrient.lower(), nutrient)
+        if ref not in pos or col not in EXTRA:
+            continue
+        try:
+            v, how = float(value), "set by hand"
+        except ValueError:
+            if value not in lookup or pd.isna(lookup[value][col]):
+                continue
+            v, how = float(lookup[value][col]), "=" + value
+        frame.at[pos[ref], col] = v
+        frame.at[pos[ref], col + " from"] = how
+
+
 def build() -> Tuple[pd.DataFrame, pd.DataFrame]:
     sr, sr_port, ndb_map = _load_sr()
-    fndds, fndds_port = _load_fndds(sr, ndb_map)
     ff, ff_port = _load_ff()
     cofid = _load_cofid()
-    cols = ["ref", "source", "name", "group"] + NUTRIENTS
+    for f in (sr, ff, cofid):
+        f["cls"] = [food_class(src, grp) for src, grp in zip(f["source"], f["group"])]
+    choline, iodine = EXTRA
+    # Iodine: measured in the UK table (and for a few US foods); everything else borrows.
+    # US iodised salt is left out - salt on sale in Ireland and the UK is rarely iodised.
+    iodine_donors = pd.concat([cofid, ff[~ff["name"].str.contains("iodized", case=False)]], ignore_index=True)
+    lookup: Dict[str, pd.Series] = {}
+    for f in (cofid, ff, sr):
+        water = f["name"].str.contains(r"^(?:Beverages, )?water,", case=False) & f[iodine].isna()
+        f.loc[water, iodine] = 0.0
+        f[iodine + " from"] = np.where(water, "water", np.where(f[iodine].notna(), "measured", ""))
+        _fill_extra(f, iodine_donors, iodine)
+        lookup.update({r: row for r, row in zip(f["ref"], f[EXTRA].to_dict("records"))})
+        _apply_overrides(f, lookup)
+    fndds, fndds_port = _load_fndds(sr, ndb_map)          # mixed dishes: iodine summed over their ingredients
+    fndds["cls"] = [food_class(src, grp) for src, grp in zip(fndds["source"], fndds["group"])]
+    fndds[iodine + " from"] = np.where(fndds[iodine].notna(), "ingredients", "")
+    _fill_extra(fndds, iodine_donors, iodine)
+    # Choline: measured in the USDA tables only.
+    fndds[choline + " from"] = np.where(fndds[choline].notna(), "measured", "")
+    for f in (sr, ff, cofid):
+        f[choline + " from"] = np.where(f[choline].notna(), "measured", "")
+    choline_donors = pd.concat([sr[sr[choline].notna()], fndds[fndds[choline].notna()]], ignore_index=True)
+    for f in (sr, ff, cofid, fndds):
+        _fill_extra(f, choline_donors, choline)
+    lookup = {}
+    for f in (sr, fndds, ff, cofid):
+        lookup.update({r: row for r, row in zip(f["ref"], f[EXTRA].to_dict("records"))})
+    for f in (sr, fndds, ff, cofid):
+        _apply_overrides(f, lookup)
+    cols = ["ref", "source", "name", "group", "cls"] + NUTRIENTS + EXTRA + EXTRA_FROM
     foods = pd.concat([f[cols] for f in (sr, fndds, ff, cofid)], ignore_index=True)
     foods = foods.dropna(subset=["Energy (kcal)"]).reset_index(drop=True)
-    foods["cls"] = [food_class(src, grp) for src, grp in zip(foods["source"], foods["group"])]
     portions = pd.concat([sr_port, fndds_port, ff_port], ignore_index=True)
     portions = portions.dropna(subset=["ref"]).reset_index(drop=True)
     return foods, portions
+
+
+def _cache_stamp() -> str:
+    """Changes whenever the hand corrections do, so the cache follows them."""
+    import hashlib
+    body = open(EXTRAS_TSV, "rb").read() if os.path.exists(EXTRAS_TSV) else b""
+    return "extras-v1 " + hashlib.sha1(body).hexdigest()
 
 
 def load(rebuild: bool = False) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """(foods per 100 g, portions) - cached after the first build."""
     foods_p = os.path.join(CACHE_DIR, "foods.pkl")
     ports_p = os.path.join(CACHE_DIR, "portions.pkl")
-    if not rebuild and os.path.exists(foods_p) and os.path.exists(ports_p):
+    stamp_p = os.path.join(CACHE_DIR, "stamp.txt")
+    fresh = os.path.exists(stamp_p) and open(stamp_p).read() == _cache_stamp()
+    if not rebuild and fresh and os.path.exists(foods_p) and os.path.exists(ports_p):
         return pd.read_pickle(foods_p), pd.read_pickle(ports_p)
     foods, portions = build()
     os.makedirs(CACHE_DIR, exist_ok=True)
     foods.to_pickle(foods_p)
     portions.to_pickle(ports_p)
+    with open(stamp_p, "w") as fh:
+        fh.write(_cache_stamp())
     return foods, portions
 
 
@@ -505,6 +661,49 @@ class Index:
                 self.post.setdefault(t, []).append(i)
         self.norm = np.array([sum(self.idf[t] for t in set(ts)) or 1.0 for ts in self.toks])
         self.cls = foods["cls"].to_numpy() if "cls" in foods.columns else np.array(["other"] * len(foods))
+        self._kcal = foods["Energy (kcal)"].to_numpy(dtype=float)
+        self._max_idf = max(self.idf.values()) if self.idf else 1.0
+        self._post_arr = {t: np.array(v) for t, v in self.post.items()}
+        lead: Dict[str, List[int]] = {}
+        for i, ts in enumerate(self.toks):
+            if ts:
+                lead.setdefault(ts[0], []).append(i)
+        self._first_arr = {t: np.array(v) for t, v in lead.items()}
+
+    def _scores(self, query: str, kcal_100g: Optional[float], wanted, strict: bool = False) -> Optional[np.ndarray]:
+        """Similarity of every food to ``query`` (as in ``search``).  ``strict`` also counts
+        query words this table has never seen, so a one-word overlap can't look like a match."""
+        q = tokens(query)
+        if not q:
+            return None
+        qw = {t: self.idf.get(t, self._max_idf if strict else 0.0) for t in set(q)}
+        qnorm = sum(qw.values()) or 1.0
+        score = np.zeros(len(self.toks))
+        first = np.zeros(len(self.toks))
+        for t, w in qw.items():
+            hits = self._post_arr.get(t)
+            if hits is not None:
+                score[hits] += w
+            lead = self._first_arr.get(t)
+            if lead is not None:
+                first[lead] = 1.0
+        sim = score / np.sqrt(qnorm * self.norm)
+        sim = sim * (1.0 + 0.15 * first)
+        if kcal_100g is not None and kcal_100g > 0:
+            rel = np.abs(self._kcal - kcal_100g) / np.maximum(kcal_100g, 20.0)
+            sim = sim * np.exp(-1.5 * np.minimum(np.where(np.isnan(rel), 1.0, rel), 2.0))
+        sim = np.where(self.cls == "baby", sim * 0.5, sim)
+        if wanted:
+            sim = sim * np.where(np.isin(self.cls, list(wanted)), 1.3, np.where(self.cls == "mixed", 0.9, 0.7))
+        return sim
+
+    def best(self, query: str, kcal_100g: Optional[float] = None, classes=None) -> Tuple[int, float]:
+        """(row position, score) of the best match - the lean form of ``search`` for bulk use."""
+        sim = self._scores(query, kcal_100g, classes)
+        if sim is None:
+            return -1, 0.0
+        i = int(np.argmax(sim))
+        return i, float(sim[i])
 
     def search(self, query: str, k: int = 10, kcal_100g: Optional[float] = None,
                sources: Optional[List[str]] = None, category: Optional[str] = None) -> pd.DataFrame:
