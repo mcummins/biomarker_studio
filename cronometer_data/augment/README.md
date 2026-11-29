@@ -28,6 +28,12 @@ New foods are matched automatically, at a lower confidence grade. To improve one
 `data/curation.tsv` and run `curate.py` (see *Improving a match* below), then `build.py` again.
 
 On a fresh machine the reference tables (15 MB, not in git) come from `./fetch_reference.sh`.
+
+**What is not in git.** The repository is public, so only the scripts are tracked. The exports, the diary
+PDFs, `output/`, and the data files built from the diary (`data/curation.tsv`, `data/food_map.csv`,
+`data/labels.csv`, `data/recipes.yaml`, `data/dropchef_pages.csv`) are git-ignored and exist only in this
+working folder - back them up with the folder, not with git. Without them the scripts still run, but
+every food falls back to an automatic match.
 The scripts need only what the app already uses (pandas, numpy, PyYAML) plus poppler's `pdftotext`
 (`brew install poppler`).
 

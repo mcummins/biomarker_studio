@@ -34,3 +34,15 @@ to run streamlit run app.py.txt
 .launcher/
 Biomarker Studio.app/
 analysis/
+
+# Cronometer food diary and everything built from it (personal; this repo is
+# public). Only the scripts under cronometer_data/augment are tracked.
+cronometer_data/servings.csv
+cronometer_data/original_detailed/
+cronometer_data/recent_diary/
+cronometer_data/augment/output/
+cronometer_data/augment/data/curation.tsv
+cronometer_data/augment/data/food_map.csv
+cronometer_data/augment/data/labels.csv
+cronometer_data/augment/data/recipes.yaml
+cronometer_data/augment/data/dropchef_pages.csv
