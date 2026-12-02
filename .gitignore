@@ -46,3 +46,4 @@ cronometer_data/augment/data/food_map.csv
 cronometer_data/augment/data/labels.csv
 cronometer_data/augment/data/recipes.yaml
 cronometer_data/augment/data/dropchef_pages.csv
+cronometer_data/augment/data/aliases.csv

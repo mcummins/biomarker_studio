@@ -31,7 +31,7 @@ On a fresh machine the reference tables (15 MB, not in git) come from `./fetch_r
 
 **What is not in git.** The repository is public, so only the scripts are tracked. The exports, the diary
 PDFs, `output/`, and the data files built from the diary (`data/curation.tsv`, `data/food_map.csv`,
-`data/labels.csv`, `data/recipes.yaml`, `data/dropchef_pages.csv`) are git-ignored and exist only in this
+`data/labels.csv`, `data/recipes.yaml`, `data/aliases.csv`, `data/dropchef_pages.csv`) are git-ignored and exist only in this
 working folder - back them up with the folder, not with git. Without them the scripts still run, but
 every food falls back to an automatic match.
 The scripts need only what the app already uses (pandas, numpy, PyYAML) plus poppler's `pdftotext`
@@ -147,6 +147,10 @@ Thindi Samosa Chaat	0.5*fndds:58124500 + 0.35*chickpeas from canned fat added @f
 ```
 
 `curate.py` flags lines whose match has a calorie density far from what the diary shows.
+
+If you log something under a stand-in name (one juice entry standing for whatever juice it was), add a line
+to `data/aliases.csv` - `food,from,to,treat_as,note` - and those entries are resolved as `treat_as` for
+that date range instead of inheriting the stand-in's own record. Give `treat_as` a line in `curation.tsv`.
 For a supplement or a product whose label you have, add rows to `data/labels.csv` instead (values per
 one logged unit). For something you cook, add it to `data/recipes.yaml`.
 

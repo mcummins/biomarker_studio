@@ -97,12 +97,37 @@ def _join(words: List[Word]) -> str:
     return " ".join(w.text for w in sorted(words, key=lambda w: (round(w.y0, 1), w.x0)))
 
 
+# The table is laid out per day: a long unit text ("large - 4 1/2\" diameter") widens it and pushes
+# the calorie column right.  ``_shift`` is how far the current day's column sits from the usual place.
+_shift = 0.0
+
+
+def _day_shifts(pages: List[List[Word]]) -> Dict[str, float]:
+    """Each day's calorie-column offset from X_KCAL_WORD, read off its own rows."""
+    from collections import Counter
+
+    votes: Dict[str, Counter] = {}
+    day = None
+    for words in pages:
+        for _y, ws in _lines(words):
+            m = _DAY.search(" ".join(w.text for w in ws))
+            if m:
+                day = datetime.strptime(m.group(1), "%B %d, %Y").strftime("%Y-%m-%d")
+                continue
+            if day is None:
+                continue
+            for w in ws:
+                if w.text == "kcal" and w.x0 > 420:          # meal headers carry theirs further left
+                    votes.setdefault(day, Counter())[round(w.x0, 1)] += 1
+    return {d: c.most_common(1)[0][0] - X_KCAL_WORD for d, c in votes.items()}
+
+
 def _anchor(words: List[Word]) -> Optional[Tuple[float, Word, Word]]:
     """(baseline y, kcal figure, 'kcal' word) of a table row, if it has one."""
     for w in words:
-        if w.text == "kcal" and abs(w.x0 - X_KCAL_WORD) < 3:
+        if w.text == "kcal" and abs(w.x0 - X_KCAL_WORD - _shift) < 3:
             same = [v for v in words if abs(v.y0 - w.y0) < 1.0]
-            nums = [v for v in same if _NUM.match(v.text) and abs(v.x1 - X_KCAL_NUM_RIGHT) < 3]
+            nums = [v for v in same if _NUM.match(v.text) and abs(v.x1 - X_KCAL_NUM_RIGHT - _shift) < 3]
             if nums:
                 return w.y0, nums[-1], w
     return None
@@ -135,7 +160,7 @@ def _parse_block(words: List[Word], qty_edge: Optional[float]) -> Optional[dict]
         cands = [w for w in words if abs(w.y0 - y) < 1.0 and _NUM.match(w.text)
                  and w is not kcal_num and abs(w.x1 - qty_edge) < 1.0]
         qty_word = cands[-1] if cands else None
-    edge = qty_edge if qty_edge is not None else 330.0
+    edge = qty_edge if qty_edge is not None else 330.0 + _shift
     skip = {id(kcal_num), id(kcal_word), id(qty_word)}
     time_words = [w for w in words if w.x0 < X_TIME_MAX]
     name_words = [w for w in words if X_NAME_MIN <= w.x0 < edge + 2 and id(w) not in skip]
@@ -157,6 +182,7 @@ def _parse_block(words: List[Word], qty_edge: Optional[float]) -> Optional[dict]
 
 
 def parse_pdf(pdf_path: str) -> ParsedDiary:
+    global _shift
     result = ParsedDiary()
     day: Optional[str] = None
     group: Optional[str] = None
@@ -164,7 +190,10 @@ def parse_pdf(pdf_path: str) -> ParsedDiary:
     rows: List[dict] = []            # {day, group, words}
     pending: List[Word] = []         # anchor-less fragment carried over a page break
 
-    for page_no, words in enumerate(_pages(pdf_path), start=1):
+    pages = _pages(pdf_path)
+    shifts = _day_shifts(pages)
+    _shift = 0.0
+    for page_no, words in enumerate(pages, start=1):
         words = [w for w in words if w.text not in ("SHOW", "MORE")]
         block: List[Word] = list(pending)
         pending = []
@@ -195,6 +224,7 @@ def parse_pdf(pdf_path: str) -> ParsedDiary:
                 close(block)
                 block = []
                 day = datetime.strptime(m.group(1), "%B %d, %Y").strftime("%Y-%m-%d")
+                _shift = shifts.get(day, 0.0)
                 group = None
                 result.days_seen.append(day)
                 prev_y = y
@@ -229,7 +259,7 @@ def parse_pdf(pdf_path: str) -> ParsedDiary:
                 continue
             if day is None or group is None:
                 continue
-            ws = [w for w in ws if w.x0 < X_RIGHT_MAX]
+            ws = [w for w in ws if w.x0 < X_RIGHT_MAX + _shift]
             if not ws:
                 continue
             if prev_y is not None and block and y - prev_y >= ROW_GAP:
@@ -244,6 +274,7 @@ def parse_pdf(pdf_path: str) -> ParsedDiary:
     for row in rows:
         by_day.setdefault(row["day"], []).append(row)
     for d, day_rows in by_day.items():
+        _shift = shifts.get(d, 0.0)
         edge = _qty_edge([r["words"] for r in day_rows])
         seq: Dict[str, int] = {}
         for row in day_rows:
@@ -256,13 +287,15 @@ def parse_pdf(pdf_path: str) -> ParsedDiary:
             if entry["qty"] is None:
                 result.problems.append(f"{d} {g}: no quantity found for '{entry['name'][:60]}'")
             result.entries.append(entry)
+    _shift = 0.0
     loaded = {e["day"] for e in result.entries}
     result.unloaded_days = [d for d in result.days_seen if d not in loaded]
     return result
 
 
 def parse_many(pdf_paths: List[str]) -> ParsedDiary:
-    """Parse several PDFs; a day loaded in a later file replaces earlier copies."""
+    """Parse several PDFs.  When a day appears in more than one file, the copy with the most
+    entries wins (a day can be only partly loaded when printed); on a tie, the later file."""
     merged = ParsedDiary()
     by_day_entries: Dict[str, List[dict]] = {}
     by_day_meals: Dict[str, List[dict]] = {}
@@ -275,8 +308,10 @@ def parse_many(pdf_paths: List[str]) -> ParsedDiary:
         for d in parsed.days_seen:
             seen[d] = seen.get(d, False) or d in loaded
         for d in loaded:
-            by_day_entries[d] = [e for e in parsed.entries if e["day"] == d]
-            by_day_meals[d] = [m for m in parsed.meals if m["day"] == d]
+            entries = [e for e in parsed.entries if e["day"] == d]
+            if len(entries) >= len(by_day_entries.get(d, [])):
+                by_day_entries[d] = entries
+                by_day_meals[d] = [m for m in parsed.meals if m["day"] == d]
     for d in sorted(by_day_entries):
         merged.entries.extend(by_day_entries[d])
         merged.meals.extend(by_day_meals.get(d, []))

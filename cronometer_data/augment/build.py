@@ -56,6 +56,7 @@ OUT = os.path.join(HERE, "output")
 FOOD_MAP_CSV = os.path.join(DATA, "food_map.csv")
 LABELS_CSV = os.path.join(DATA, "labels.csv")
 RECIPES_YAML = os.path.join(DATA, "recipes.yaml")
+ALIASES_CSV = os.path.join(DATA, "aliases.csv")
 
 E, P, C, F = "Energy (kcal)", "Protein (g)", "Carbs (g)", "Fat (g)"
 FIBER, NET, ALC = "Fiber (g)", "Net Carbs (g)", "Alcohol (g)"
@@ -400,6 +401,7 @@ GENERIC_UNIT_G = {"oz": 28.35, "ml": 1.0, "fl oz": 29.57, "lb": 453.6, "kg": 100
 class Build:
     def __init__(self):
         self.rows, self.old, self.daily, self.parsed = inputs.load_all()
+        self._apply_aliases()
         self.ref = Reference()
         self.food_map = load_food_map()
         self.labels = load_labels()
@@ -409,6 +411,26 @@ class Build:
         self.category = self.rows.groupby("Food Name")["Category"].first().to_dict()
         self._profile_cache: Dict[str, Optional[dict]] = {}
         self._build_library()
+
+    def _apply_aliases(self):
+        """data/aliases.csv: diary entries logged under a stand-in name.
+
+        ``food, from, to, treat_as`` - rows of ``food`` dated from..to (either may
+        be blank) are resolved as ``treat_as`` instead, so they stop inheriting the
+        stand-in's own record.  The output keeps the logged name and says so."""
+        rows = self.rows
+        rows["logged_name"] = rows["Food Name"]
+        self.aliased = 0
+        if not os.path.exists(ALIASES_CSV):
+            return
+        with open(ALIASES_CSV, newline="", encoding="utf-8") as fh:
+            for a in csv.DictReader(line for line in fh if not line.lstrip().startswith("#")):
+                if not a.get("food") or not a.get("treat_as"):
+                    continue
+                hit = (rows["logged_name"] == a["food"]) & (rows["Day"] >= (a.get("from") or "0000")) & (rows["Day"] <= (a.get("to") or "9999"))
+                rows.loc[hit, "Food Name"] = a["treat_as"]
+                rows.loc[hit, "old_row"] = -1
+                self.aliased += int(hit.sum())
 
     # Cronometer's own numbers, from the old detailed export -----------------------
     def _build_library(self):
@@ -776,7 +798,7 @@ class Build:
             if density_limited[pos]:
                 conf[pos] = "low"
                 match[pos] = how + "; calorie density far from the match, amount limited"
-        out = rows[["row", "Day", "Time", "Group", "Food Name", "Amount", "Category", "qty", "unit", "kcal_src"]].copy()
+        out = rows[["row", "Day", "Time", "Group", "Food Name", "logged_name", "Amount", "Category", "qty", "unit", "kcal_src"]].copy()
         for k, name in enumerate(NUTRIENTS):
             out[name] = V[:, k]
         out["grams"] = grams_out
@@ -1082,6 +1104,9 @@ class Build:
             extra += EXTRA + EXTRA_FROM
             out[EXTRA] = out[EXTRA].clip(lower=0)
         sv = out.rename(columns={"kcal_src": "kcal_source", "cells_cronometer": "cells_from_cronometer"})
+        stand_in = sv["logged_name"] != sv["Food Name"]          # rows resolved under another name (aliases.csv)
+        sv.loc[stand_in, "match"] = "treated as '" + sv.loc[stand_in, "Food Name"] + "' (aliases.csv); " + sv.loc[stand_in, "match"].astype(str)
+        sv["Food Name"] = sv["logged_name"]
         if EXTRA[0] in sv.columns:
             sv[EXTRA] = sv[EXTRA].round(2)
         sv.loc[sv["kcal_source"] == "", "kcal_source"] = "estimated"
